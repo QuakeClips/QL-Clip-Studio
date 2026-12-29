@@ -13,6 +13,6 @@ Every change is looked at before it gets in, and some will be turned down. Pleas
 - names or Steam IDs of players, and no accusations against anybody
 - your own Windows user name or folders. "Copy problem details" in the app leaves these out
 
-A new file in `app/`, `native/` or `launcher/` also has to go on the list in `build_files.json`: `null` for a text, its SHA-256 for a program or an archive.
+A new file in `app/`, `native/` or `launcher/` also has to go on the list in `build_files.json`: `null` for a text, its SHA-256 for a program or an archive. `python build.py --check` says whether everything is as it should be. A new launcher needs its SHA-256 there as well (`QL Clip Studio.exe`), otherwise no zip is made.
 
 Changes to the checks for suspicious moments need numbers: how many more people would be listed, and measured on what.

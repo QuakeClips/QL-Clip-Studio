@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import struct
 import sys
 import tempfile
 import unittest
@@ -10,6 +11,11 @@ import zipfile
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, HERE)
 import build  # noqa: E402
+
+
+def program(machine=0x8664, kind=0x22, magic=0x20b):
+    """The beginning of a Windows program, and nothing more."""
+    return b'MZ' + b'\0' * 58 + struct.pack('<I', 64) + b'PE\0\0' + struct.pack('<HHIIIHH', machine, 1, 0, 0, 0, 240, kind) + struct.pack('<H', magic) + b'\0' * 300
 
 
 class Build(unittest.TestCase):
@@ -33,7 +39,9 @@ class Build(unittest.TestCase):
         return ' | '.join(build.collect(self.d)[1])
 
     def test_this_repository(self):
-        self.assertEqual(build.collect()[1], [])
+        self.assertEqual(build.collect()[1] + build.around(), [])
+        with open(os.path.join(HERE, 'build_files.json'), encoding='utf-8') as f:
+            self.assertRegex(json.load(f)[build.LAUNCHER], '^[0-9a-f]{64}$')
 
     def test_only_what_is_on_the_list(self):
         self.assertEqual(self.wrong(), '')
@@ -48,7 +56,7 @@ class Build(unittest.TestCase):
         self.assertIn('has to name its SHA-256', self.wrong())
 
     def test_private_things(self):
-        steam = b'7656119' + b'1' * 10
+        steam = str(build.STEAM + 12345).encode()
         for raw, says in ((b'x = ' + steam, 'a Steam ID'), (b'C:\\' + b'Users\\someone\\x', 'a folder of somebody'), (b'/ho' + b'me/someone/x', 'a folder of somebody'), (b'-----BEGIN ' + b'PRIVATE KEY-----\n' + b'MI' + b'A' * 64, 'a key')):
             with self.subTest(says):
                 self.put('app/a.py', raw)
@@ -56,6 +64,51 @@ class Build(unittest.TestCase):
         self.put('app/a.py', b'')
         self.put('app/x.dm_91', b'')
         self.assertIn('must never be in here', self.wrong())
+
+    def test_every_steam_id_there_can_be(self):
+        """Made-up numbers: account 0, the last one there can be, the first that begins with 765612, and what is beside them."""
+        first, last = build.STEAM, build.STEAM + (1 << 32) - 1
+        for x, there in ((first, True), (first - 1, False), (last, True), (last + 1, False), (7656120 * 10 ** 10, True), (7656120 * 10 ** 10 - 1, True), (7656119 * 10 ** 10 + 1, False)):
+            for raw in (b'x%dx' % x, ('id=%d;' % x).encode('utf-16-le')):
+                with self.subTest(x):
+                    self.assertEqual(bool(build.look('a', raw)), there)
+        self.assertEqual(build.look('a', b'1%d %d1' % (first, first)), [])
+
+    def test_the_rest_of_the_repository(self):
+        self.assertEqual(build.around(self.d), [])
+        os.mkdir(os.path.join(self.d, 'docs'))
+        self.put('docs/x.txt', b'%d' % (build.STEAM + 1), False)
+        self.assertEqual(build.around(self.d), ['docs/x.txt: a Steam ID is in it'])
+
+    def test_launcher(self):
+        """From a review: a text file with the name of the launcher went into the zip."""
+        import hashlib
+        p, good = os.path.join(self.d, 'x.exe'), program()
+
+        def wrong(raw, sha=None):
+            with open(p, 'wb') as f:
+                f.write(raw)
+            with open(os.path.join(self.d, 'build_files.json'), 'w', encoding='utf-8') as f:
+                json.dump({build.LAUNCHER: sha} if sha else {}, f)
+            return ' '.join(build.launcher(p, self.d)[1])
+        self.assertEqual(wrong(good, hashlib.sha256(good).hexdigest()), '')
+        for raw in (b'just a text', b'', b'MZ', b'MZ' + b'x' * 200, good[:70], good.replace(b'PE', b'XX')):
+            self.assertIn('not a Windows program', wrong(raw, hashlib.sha256(raw).hexdigest()))
+        for raw in (program(0x14c), program(kind=0x2022), program(kind=0x20), program(magic=0x10b)):      # 32 bits, a DLL, cannot be started, 32 bits
+            self.assertIn('not a 64-bit Windows program', wrong(raw, hashlib.sha256(raw).hexdigest()))
+        self.assertIn('does not name its SHA-256', wrong(good))
+        self.assertIn('not the bytes', wrong(good + b'1', hashlib.sha256(good).hexdigest()))
+        private = good + b'%d' % (build.STEAM + 5)
+        self.assertIn('a Steam ID', wrong(private, hashlib.sha256(private).hexdigest()))
+        self.assertIn('cannot be read', ' '.join(build.launcher(os.path.join(self.d, 'none.exe'), self.d)[1]))
+
+    def test_no_zip_with_another_launcher(self):
+        import subprocess
+        with open(os.path.join(self.d, 'x.exe'), 'w') as f:
+            f.write('just a text')
+        p = subprocess.run([sys.executable, '-B', os.path.join(HERE, 'build.py'), '--launcher', os.path.join(self.d, 'x.exe')], capture_output=True, text=True)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('not a Windows program', p.stderr)
 
     def test_inside_an_archive(self):
         import hashlib

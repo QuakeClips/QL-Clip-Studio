@@ -24,6 +24,10 @@ The app itself runs on your PC, and no demo, result or video is sent anywhere. I
 - **Look up players online** (Settings) is **on** when you first start the app. When you look at a player, it asks steamcommunity.com for the current profile name, and qlstats.net for the rating and earlier names. Only the Steam ID is sent, and as with any website, they see your IP address. Switch it off to keep the app from asking.
 - Links to player pages open in your browser when you click them.
 
+## The older analyzer
+
+`app/analyzer/` is an older program that reads the demos for this app. It can also write reports of its own, which the app does not use, and it knows labels for players in a file `players.txt`. The app never writes such a label and does not need any. If you write one by hand: "trusted" and "cleared" are **your word, not a finding**. They only change whom the older analyzer compares others with, and keep the app from suggesting that player on its own. The newer checks (`app/detect.py` and what it uses) do not look at them, and nobody is ever taken for proven clean.
+
 ## Install
 
 Download the zip from Releases, unzip it, and open `QL Clip Studio.exe`. It needs 64-bit Windows and Quake Live. On first start, press **Install everything**.

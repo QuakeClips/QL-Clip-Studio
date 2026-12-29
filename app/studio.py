@@ -14,6 +14,7 @@ import hashlib
 import http.server
 import importlib
 import importlib.util
+import ipaddress
 import json
 import mimetypes
 import os
@@ -2379,6 +2380,23 @@ def view(q):
 PLAIN = set('a an and as at by for if in int is it line main no not of ok on or out str the to true'.split())
 
 
+def no_ipv6(text):
+    """Takes out every IPv6 address. The times 12:34:56 and the [1::2] of a program are none, and ::1 is this very PC."""
+    def hide(m):
+        x, rest = m[0], ''
+        if re.fullmatch(r'\d{0,3}::\d{0,3}', x):              # x[1::3]
+            return x
+        while x:
+            try:
+                return ('[address]' if int(ipaddress.IPv6Address(x.partition('%')[0])) >> 16 else x) + rest
+            except ValueError:                               # the colon or the dot behind it can belong to the sentence
+                if x[-1] not in ':.':
+                    return m[0]
+                x, rest = x[:-1], x[-1] + rest
+        return m[0]
+    return re.sub(r'(?<![\w:.])(?=[0-9A-Fa-f.]*:[0-9A-Fa-f.]*:)[0-9A-Fa-f:.]+(?:%[\w-]+(?:\.[\w-]+)*)?', hide, text)
+
+
 def scrub(text, names=()):
     """Takes out everything that says who or where: folders, computer and account name, demo and player names, Steam IDs, addresses."""
     text = re.sub(r'Recording (\d+) of (\d+): .* at ', r'Recording \1 of \2: [player] at ', text)
@@ -2387,8 +2405,9 @@ def scrub(text, names=()):
     text = re.sub(r'(?:(?<![A-Za-z])[A-Za-z]:[\\/]|\\\\|/(?=(?:home|Users|tmp|root|mnt|var)/))[^\n"\'<>|]*[\\/]', '[folder]/', text)
     text = re.sub(r'[^\s"\'\\/][^"\'\\/\n\[\]]*\.dm_\d+', '[demo]', text)
     text = re.sub(r'\S+__\S+_\d+(_f)?(?= |$)', '[moment]', text, flags=re.M)
-    text = re.sub(r'(?<!\d)7656119\d{10}(?!\d)|STEAM_[0-5]:[01]:\d+|\[?U:1:\d+\]?', '[steam id]', text)
+    text = re.sub(r'(?<!\d)7656(?:119|120)\d{10}(?!\d)|STEAM_[0-5]:[01]:\d+|\[?U:1:\d+\]?', '[steam id]', text)
     text = re.sub(r'[\w.+-]+@[\w-]+\.[\w.]+', '[address]', text)
+    text = no_ipv6(text)
     text = re.sub(r'(?<![\d.])\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?(?![\d.])', '[address]', text)
     for v in ('USERNAME', 'USER', 'COMPUTERNAME', 'USERDOMAIN', 'LOGNAME'):
         if len(os.environ.get(v) or '') >= 3:

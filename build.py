@@ -1,21 +1,30 @@
 """Makes the zip that people download:  python build.py --launcher "QL Clip Studio.exe"
+Only looks at everything:              python build.py --check
 
 Only what is named in build_files.json gets in. It stops when a file is there that is not on that list, when one of the list is missing, when a program or an archive has other bytes than it
-says there, and when a name or a text looks like something that must never be given to anybody. A new file has to be put on the list by hand, which somebody then sees in the pull request."""
+says there, and when a name or a text looks like something that must never be given to anybody. A new file has to be put on the list by hand, which somebody then sees in the pull request.
+The launcher has to be a Windows program and exactly the one whose SHA-256 is there, too. The finished zip is looked at once more, with every archive inside it."""
 import argparse
 import hashlib
 import io
 import json
 import os
 import re
+import struct
 import sys
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-PLACES = ('app', 'native', 'launcher')
+PLACES, LAUNCHER = ('app', 'native', 'launcher'), 'QL Clip Studio.exe'
+STEAM = 0x0110000100000000                                  # the Steam ID of account 0. An ordinary account has this plus its number, which has 32 bits
 NEVER = re.compile(r'\.(dm_\d+|bsp|pk3|jsonl|mp4|avi|mkv|csv|log|mp3|wav|ogg|flac|db|sqlite|env|pem|key|pdb)$', re.I)
-PRIVATE = {'a Steam ID': re.compile(rb'7656119\d{10}'), 'a folder of somebody': re.compile(rb'(?i)[a-z]:[\\/]{1,2}users[\\/]{1,2}(?!public\b)[a-z0-9]|/home/[a-z0-9]|/Users/[a-z0-9]'),
+PRIVATE = {'a folder of somebody': re.compile(rb'(?i)[a-z]:[\\/]{1,2}users[\\/]{1,2}(?!public\b)[a-z0-9]|/home/[a-z0-9]|/Users/[a-z0-9]'),
            'a key': re.compile(rb'-----BEGIN [A-Z ]*PRIVATE KEY-----(\\[rn]|\s)*(M[A-Z]|b3Bl)[A-Za-z0-9+/=]{30}|\bgh[pousr]_[A-Za-z0-9]{30}|github_pat_\w{20}|discord(app)?\.com/api/webhooks/\d')}
+
+
+def steam_ids(raw):
+    """Every number in it that can be the Steam ID of somebody."""
+    return [x for x in map(int, re.findall(rb'(?<!\d)7656\d{13}(?!\d)', raw)) if 0 <= x - STEAM < 1 << 32]
 
 
 def look(name, raw, deep=0):
@@ -23,6 +32,8 @@ def look(name, raw, deep=0):
     if NEVER.search(name):
         return ['%s: such a file must never be in here' % name]
     wrong = ['%s: %s is in it' % (name, what) for what, x in PRIVATE.items() if x.search(raw) or x.search(raw.replace(b'\0', b''))]
+    if steam_ids(raw) or steam_ids(raw.replace(b'\0', b'')):
+        wrong.append('%s: a Steam ID is in it' % name)
     if raw[:2] == b'PK':
         if deep > 2:
             return wrong + ['%s: too many archives in one another' % name]
@@ -36,10 +47,46 @@ def look(name, raw, deep=0):
     return wrong
 
 
+def no_program(raw):
+    """Why this is no 64-bit Windows program, or ''."""
+    if len(raw) < 64 or raw[:2] != b'MZ':
+        return 'not a Windows program'
+    at = struct.unpack_from('<I', raw, 60)[0]
+    if raw[at:at + 4] != b'PE\0\0' or len(raw) < at + 26:
+        return 'not a Windows program'
+    machine, kind, magic = struct.unpack_from('<H', raw, at + 4)[0], struct.unpack_from('<H', raw, at + 22)[0], struct.unpack_from('<H', raw, at + 24)[0]
+    return '' if machine == 0x8664 and magic == 0x20b and kind & 2 and not kind & 0x2000 else 'not a 64-bit Windows program that can be started'
+
+
+def launcher(path, here=HERE):
+    """(what is in the launcher, what is wrong with it)."""
+    with open(os.path.join(here, 'build_files.json'), encoding='utf-8') as f:
+        sha = json.load(f).get(LAUNCHER)
+    try:
+        with open(path, 'rb') as f:
+            raw = f.read()
+    except OSError as ex:
+        return b'', ['%s: cannot be read (%s)' % (LAUNCHER, ex.strerror)]
+    why = no_program(raw) or (not sha and 'build_files.json does not name its SHA-256') or (hashlib.sha256(raw).hexdigest() != sha and 'not the bytes that build_files.json names')
+    return raw, ['%s: %s' % (LAUNCHER, why)] if why else look(LAUNCHER, raw)
+
+
+def around(here=HERE):
+    """What must not be in the rest of the repository, which is not in the zip but can be read by everybody."""
+    wrong = []
+    for d, sub, names in os.walk(here):
+        sub[:] = [x for x in sub if x not in ('.git', 'dist', '__pycache__') and (d != here or x not in PLACES)]
+        for n in sorted(names):
+            with open(os.path.join(d, n), 'rb') as f:
+                wrong += look(os.path.relpath(os.path.join(d, n), here).replace(os.sep, '/'), f.read())
+    return wrong
+
+
 def collect(here=HERE):
-    """({file: what is in it}, what is wrong). build_files.json: {file: SHA-256 of a program or an archive, or null for a text}."""
+    """({file: what is in it}, what is wrong). build_files.json: {file: SHA-256 of a program or an archive, or null for a text}. The launcher is on it, but not in the repository."""
     with open(os.path.join(here, 'build_files.json'), encoding='utf-8') as f:
         listed = json.load(f)
+    listed.pop(LAUNCHER, None)
     there, raw, wrong = set(), {}, []
     for place in PLACES:
         for d, sub, names in os.walk(os.path.join(here, place)):
@@ -63,29 +110,36 @@ def main():
     p.add_argument('--check', action='store_true', help='only say whether everything is as it should be')
     a = p.parse_args()
     raw, wrong = collect()
+    wrong += around()
+    if a.launcher:
+        start, bad = launcher(a.launcher)
+        wrong += bad
     if wrong:
-        sys.exit('No zip was made.\n' + '\n'.join(wrong))
+        sys.exit('Not as it should be, and no zip was made:\n' + '\n'.join(wrong))
     if a.check:
-        return print('%d files, all of them as they should be' % len(raw))
+        return print('%d files for the zip and everything around them: as it should be' % len(raw))
     if not a.launcher:
         p.error('--launcher is missing')
     out = {k: v for k, v in raw.items() if k.startswith('app/')}
     out['app/files.json'] = json.dumps({k[4:]: hashlib.sha256(v).hexdigest() for k, v in out.items()}, indent=1).encode()
-    for k, path in (('QL Clip Studio.exe', a.launcher), ('Read me.txt', os.path.join(HERE, 'Read me.txt')), ('LICENSE.txt', os.path.join(HERE, 'LICENSE'))):
+    out[LAUNCHER] = start
+    for k, path in (('Read me.txt', os.path.join(HERE, 'Read me.txt')), ('LICENSE.txt', os.path.join(HERE, 'LICENSE'))):
         with open(path, 'rb') as f:
             out[k] = f.read()
-        wrong += look(k, out[k])
-    if wrong:
-        sys.exit('No zip was made.\n' + '\n'.join(wrong))
     out.update({'app/analyzer/source/' + k[7:]: v for k, v in raw.items() if k.startswith('native/')})      # the GPL wants the source beside the programs
     version = re.search(rb"^VERSION = '([\d.]+)", raw['app/studio.py'], re.M)[1].decode()
     os.makedirs(os.path.join(HERE, 'dist'), exist_ok=True)
     path = os.path.join(HERE, 'dist', 'QL_Clip_Studio_%s.zip' % version)
-    with zipfile.ZipFile(path, 'w', zipfile.ZIP_DEFLATED) as z:
+    whole = io.BytesIO()
+    with zipfile.ZipFile(whole, 'w', zipfile.ZIP_DEFLATED) as z:
         for k in sorted(out):
             z.writestr('QL Clip Studio/' + k, out[k])
-    with open(path, 'rb') as f:
-        print(path, hashlib.sha256(f.read()).hexdigest())
+    wrong = look(os.path.basename(path), whole.getvalue())
+    if wrong:
+        sys.exit('Not as it should be, and no zip was made:\n' + '\n'.join(wrong))
+    with open(path, 'wb') as f:
+        f.write(whole.getvalue())
+    print(path, hashlib.sha256(whole.getvalue()).hexdigest())
 
 
 if __name__ == '__main__':

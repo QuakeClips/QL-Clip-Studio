@@ -738,7 +738,7 @@ def index_page(results, generated, players=None, prev=None):
              'grouped by player, playable right on the page</span></p>')
     b.append('<p><a href="alts.html">Possible second accounts &rarr;</a> <span class="dim">accounts that play alike and '
              'were never in a match together</span><br><a href="validation.html">How well the checks work on your demos '
-             '&rarr;</a> <span class="dim">false alarms on trusted players and catch rates for simulated cheats (create '
+             '&rarr;</a> <span class="dim">flags on players you listed as trusted, and catch rates for simulated cheats (create '
              'or refresh it with: py validate.py)</span></p>')
     b.append(D.dashboard_html(players, player_slug, len(results), prev))
     b.append(D.wall_board_html(players, player_slug, sum(1 for r in results if r.get('walls')), len(results)))
