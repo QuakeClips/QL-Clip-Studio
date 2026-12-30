@@ -636,7 +636,7 @@ def _base_note(mode, fbinfo):
         return ('Compared with trusted players, except %d%% of these events (%s), where trusted players had too little '
                 'data: those parts were compared with all players in the same mode (not verified clean).' % (
                     round(100 * fbinfo['share']), ', '.join(fbinfo['modes'])))
-    return 'Compared with trusted players.'
+    return 'Compared with the players you listed as trusted (your word, not a finding).'
 
 
 def large(s_):
@@ -777,7 +777,7 @@ def dashboard_html(players, slug_of, n_demos, prev=None):
                                     len(up), len(down), (' Moved up: ' + ', '.join(esc(P['name']) for P in up[:8]) + '.') if up else ''))
     nb = sum(1 for v in BASES.values() if v == 'trusted')
     b.append('<p class="dim">%s</p>' % (
-        'Baselines ("typical player") come from your trusted and cleared players for %d of %d checks.' % (nb, len(BASES))
+        'Baselines ("typical player") come from the players you listed as trusted or cleared for %d of %d checks. Nobody has proven that they are clean.' % (nb, len(BASES))
         if nb else 'Baselines ("typical player") come from all players. List trusted players in qla_reports\\players.txt '
         'and, once 8 or more have data for a check, they become its baseline instead.'))
     done = [P for P in ranked if P.get('status') in ('cleared', 'trusted') and P['score']['tier'] != 'Normal']
@@ -804,7 +804,7 @@ def dashboard_html(players, slug_of, n_demos, prev=None):
     if done:
         b.append('<details><summary>Cleared or trusted players who are still flagged (%d)</summary><p class="dim">'
                  'Listed in qla_reports\\players.txt as trusted or cleared, so they are left off the review list. '
-                 'Flags on trusted players are false alarms; they are counted on the validation page.</p><ul>%s</ul>'
+                 'That is somebody\'s word and no proof, so a flag here can be a false alarm or not.</p><ul>%s</ul>'
                  '</details>' % (len(done), ''.join('<li><a href="players/%s.html">%s</a> %s, %s</li>' % (
                      esc(slug_of(P)), esc(P['name']), status_pill(P), esc(P['score']['top']['label']))
                      for P in done)))

@@ -935,7 +935,7 @@ def page(done, trusted, players, fits, D, R, labels, units=None, tb_by=None, sw_
              'same on every run with the same demos.</div>')
     b.append(summary_section(sorted(done, key=lambda x: x['file']), units or {}, fits, D))
     # false alarms
-    b.append('<h2>False alarms on trusted and cleared players</h2>')
+    b.append('<h2>Flags on players you listed as trusted or cleared</h2><p class="dim">That they are clean is your word, not a finding. A flag here is a false alarm only if you are right.</p>')
     if not trusted:
         b.append('<p class="dim">No trusted or cleared players with enough data yet. List them in '
                  'qla_reports\\players.txt (one Steam ID and the word trusted per line) and run this again.</p>')
