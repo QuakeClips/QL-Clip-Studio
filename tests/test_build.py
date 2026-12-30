@@ -113,6 +113,36 @@ class Build(unittest.TestCase):
         git('add', '-f', 'dist/x.txt', '__pycache__/x.txt', 'app/__pycache__/x.txt')
         self.assertEqual(build.around(self.d), ['%s/x.txt: a Steam ID is in it' % d for d in ('__pycache__', 'app/__pycache__', 'dist')])
 
+    def test_no_symbolic_links(self):
+        """From the review of build 39: a folder that was a link in app/ went through both checks. A link to a folder, to a file, to nowhere, to a private folder, inside and outside app/."""
+        made = []
+        for name, to in (('app/elsewhere', os.path.join(self.d, 'native')), ('app/one.py', os.path.join(self.d, 'app', 'a.py')), ('app/nowhere.py', os.path.join(self.d, 'gone')),
+                         ('native/home', '/ho' + 'me/someone'), ('docs/x', os.path.join(self.d, 'app'))):
+            os.makedirs(os.path.dirname(os.path.join(self.d, name)), exist_ok=True)
+            try:
+                os.symlink(to, os.path.join(self.d, name), target_is_directory=os.path.isdir(to))
+            except (OSError, NotImplementedError):
+                self.skipTest('this PC makes no links')
+            made.append(name)
+        self.assertEqual(self.wrong().count('a symbolic link'), 4)
+        self.assertEqual(build.around(self.d), ['docs/x: a symbolic link, and none may be in here'])
+        self.assertEqual(sorted(x.split(':')[0] for x in build.links(self.d)), sorted(made))
+        for name in made:
+            os.remove(os.path.join(self.d, name)) if not os.path.isdir(os.path.join(self.d, name)) or os.path.islink(os.path.join(self.d, name)) else None
+        self.assertNotIn('symbolic', self.wrong() + ' '.join(build.around(self.d)))
+
+    def test_a_link_that_git_knows(self):
+        """Also one that is only in what git has, as when it was checked out without links."""
+        import subprocess
+        git = lambda *a: subprocess.run(['git', '-C', self.d, *a], check=True, capture_output=True, input=b'app/a.py')
+        try:
+            git('init', '-q')
+            blob = git('hash-object', '-w', '--stdin').stdout.decode().strip()
+            git('update-index', '--add', '--cacheinfo', '120000,%s,app/link' % blob)
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest('no git')
+        self.assertIn('app/link: a symbolic link', self.wrong())
+
     def test_the_rest_of_the_repository(self):
         self.assertEqual(build.around(self.d), [])
         os.mkdir(os.path.join(self.d, 'docs'))

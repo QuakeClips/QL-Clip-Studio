@@ -88,16 +88,15 @@ def tracked(here=HERE):
 
 def around(here=HERE):
     """What must not be in the rest of the repository, which is not in the zip but can be read by everybody."""
-    wrong, seen = [], set()
+    wrong, seen = [x for x in links(here) if x.split('/')[0] not in PLACES], set()
     for d, sub, names in os.walk(here):
-        sub[:] = [x for x in sub if x not in ('.git', 'dist', '__pycache__') and (d != here or x not in PLACES)]
+        sub[:] = [x for x in sub if x not in ('.git', 'dist', '__pycache__') and (d != here or x not in PLACES) and not os.path.islink(os.path.join(d, x))]
         for n in sorted(names):
             seen.add(os.path.relpath(os.path.join(d, n), here).replace(os.sep, '/'))
     here_too = {k for k in tracked(here) if os.path.lexists(os.path.join(here, k))}
     for k in sorted(seen | {k for k in here_too if k.split('/')[0] not in PLACES or '__pycache__' in k.split('/')}):
         p = os.path.join(here, *k.split('/'))
         if os.path.islink(p):
-            wrong += look(k, os.fsencode(os.readlink(p)))
             continue
         if os.path.isdir(p):
             wrong.append('%s: another repository, which cannot be looked into' % k)
@@ -105,6 +104,24 @@ def around(here=HERE):
         with open(p, 'rb') as f:
             wrong += look(k, f.read())
     return wrong
+
+
+def links(here=HERE):
+    """Every symbolic link in the repository, as a file, as a folder or pointing nowhere, and every one git knows. None may be in it: a link can point anywhere on the PC of whoever builds,
+    and nothing here needs one."""
+    out = set()
+    for d, sub, names in os.walk(here):
+        sub[:] = [x for x in sub if x != '.git' or d != here]
+        for n in sub + names:
+            if os.path.islink(os.path.join(d, n)):
+                out.add(os.path.relpath(os.path.join(d, n), here).replace(os.sep, '/'))
+    if os.path.exists(os.path.join(here, '.git')):
+        try:
+            text = subprocess.run(['git', '-C', here, 'ls-files', '-s', '-z'], capture_output=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError) as ex:
+            raise SystemExit('git could not say which files belong to this repository: %s' % ex)
+        out |= {os.fsdecode(x.split(b'\t', 1)[1]) for x in text.split(b'\0') if x.startswith(b'120000 ')}
+    return ['%s: a symbolic link, and none may be in here' % k for k in sorted(out)]
 
 
 def collect(here=HERE):
@@ -115,8 +132,9 @@ def collect(here=HERE):
     there, raw, wrong = set(), {}, []
     for place in PLACES:
         for d, sub, names in os.walk(os.path.join(here, place)):
-            sub[:] = [x for x in sub if x != '__pycache__']
-            there |= {os.path.relpath(os.path.join(d, n), here).replace(os.sep, '/') for n in names}
+            sub[:] = [x for x in sub if x != '__pycache__' and not os.path.islink(os.path.join(d, x))]
+            there |= {os.path.relpath(os.path.join(d, n), here).replace(os.sep, '/') for n in names if not os.path.islink(os.path.join(d, n))}
+    wrong += [x for x in links(here) if x.split('/')[0] in PLACES]
     wrong += ['%s: not in build_files.json' % k for k in sorted(there - set(listed))] + ['%s: missing' % k for k in sorted(set(listed) - there)]
     for k in sorted(there & set(listed)):
         with open(os.path.join(here, *k.split('/')), 'rb') as f:
