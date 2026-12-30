@@ -11,6 +11,7 @@ import json
 import os
 import re
 import struct
+import subprocess
 import sys
 import zipfile
 
@@ -28,20 +29,23 @@ def steam_ids(raw):
 
 
 def look(name, raw, deep=0):
-    """What must not be in this file, or in an archive inside it."""
+    """What must not be in this file, in its name with all folders, or in an archive inside it."""
     if NEVER.search(name):
         return ['%s: such a file must never be in here' % name]
+    called = name.encode('utf-8', 'surrogateescape')
     wrong = ['%s: %s is in it' % (name, what) for what, x in PRIVATE.items() if x.search(raw) or x.search(raw.replace(b'\0', b''))]
+    wrong += ['%s: %s is in its name' % (name, what) for what, x in PRIVATE.items() if x.search(called)]
     if steam_ids(raw) or steam_ids(raw.replace(b'\0', b'')):
         wrong.append('%s: a Steam ID is in it' % name)
+    if steam_ids(called):
+        wrong.append('%s: a Steam ID is in its name' % name)
     if raw[:2] == b'PK':
         if deep > 2:
             return wrong + ['%s: too many archives in one another' % name]
         try:
             with zipfile.ZipFile(io.BytesIO(raw)) as z:
                 for i in z.infolist():
-                    if not i.is_dir():
-                        wrong += look(name + '/' + i.filename, z.read(i), deep + 1)
+                    wrong += look(name + '/' + i.filename, b'' if i.is_dir() else z.read(i), deep + 1)
         except (zipfile.BadZipFile, RuntimeError, NotImplementedError) as ex:
             wrong.append('%s: cannot be opened (%s)' % (name, ex))
     return wrong
@@ -71,14 +75,35 @@ def launcher(path, here=HERE):
     return raw, ['%s: %s' % (LAUNCHER, why)] if why else look(LAUNCHER, raw)
 
 
+def tracked(here=HERE):
+    """Every file that git knows, wherever it is, also in a folder that is left out otherwise. Nothing when this is no repository or there is no git."""
+    if not os.path.exists(os.path.join(here, '.git')):
+        return []
+    try:
+        out = subprocess.run(['git', '-C', here, 'ls-files', '-z'], capture_output=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as ex:
+        raise SystemExit('git could not say which files belong to this repository: %s' % ex)
+    return [os.fsdecode(x) for x in out.split(b'\0') if x]
+
+
 def around(here=HERE):
     """What must not be in the rest of the repository, which is not in the zip but can be read by everybody."""
-    wrong = []
+    wrong, seen = [], set()
     for d, sub, names in os.walk(here):
         sub[:] = [x for x in sub if x not in ('.git', 'dist', '__pycache__') and (d != here or x not in PLACES)]
         for n in sorted(names):
-            with open(os.path.join(d, n), 'rb') as f:
-                wrong += look(os.path.relpath(os.path.join(d, n), here).replace(os.sep, '/'), f.read())
+            seen.add(os.path.relpath(os.path.join(d, n), here).replace(os.sep, '/'))
+    here_too = {k for k in tracked(here) if os.path.lexists(os.path.join(here, k))}
+    for k in sorted(seen | {k for k in here_too if k.split('/')[0] not in PLACES or '__pycache__' in k.split('/')}):
+        p = os.path.join(here, *k.split('/'))
+        if os.path.islink(p):
+            wrong += look(k, os.fsencode(os.readlink(p)))
+            continue
+        if os.path.isdir(p):
+            wrong.append('%s: another repository, which cannot be looked into' % k)
+            continue
+        with open(p, 'rb') as f:
+            wrong += look(k, f.read())
     return wrong
 
 

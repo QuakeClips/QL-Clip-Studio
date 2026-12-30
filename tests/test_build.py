@@ -74,6 +74,45 @@ class Build(unittest.TestCase):
                     self.assertEqual(bool(build.look('a', raw)), there)
         self.assertEqual(build.look('a', b'1%d %d1' % (first, first)), [])
 
+    def test_private_things_in_a_name(self):
+        """From a review: a file whose name alone had a Steam ID in it went through. In the name, in a folder, in an archive, and in an archive in an archive."""
+        import io
+        steam = str(build.STEAM + 77)
+        key = 'gh' + 'p_' + 'a' * 36
+        for name in (steam + '.txt', 'x_%s_y.py' % steam, steam + '/a.txt', 'a/%s/b/c.txt' % steam):
+            self.assertEqual(build.look(name, b'nothing'), ['%s: a Steam ID is in its name' % name])
+        for name in ('C:/' + 'Users/someone/a.txt', 'x/ho' + 'me/someone/a.txt', key + '.txt'):
+            self.assertIn('is in its name', ' '.join(build.look(name, b'')))
+        for name in ('1%s.txt' % steam, '%d.txt' % (build.STEAM - 1), 'a/b.txt'):
+            self.assertEqual(build.look(name, b''), [])
+
+        def zipped(*names, inside=None):
+            b = io.BytesIO()
+            with zipfile.ZipFile(b, 'w') as z:
+                for n in names:
+                    z.writestr(n, inside or '')
+            return b.getvalue()
+        for raw in (zipped('a/%s.txt' % steam), zipped(steam + '/'), zipped('in.zip', inside=zipped('%s.txt' % steam))):
+            self.assertIn('a Steam ID is in its name', ' '.join(build.look('s.zip', raw)))
+        self.put('app/%s.py' % steam, b'')
+        self.assertIn('app/%s.py: a Steam ID is in its name' % steam, self.wrong())
+        os.remove(os.path.join(self.d, 'app', steam + '.py'))
+
+    def test_every_file_git_knows(self):
+        """Also one in a folder that is left out otherwise, and only when git knows it."""
+        import subprocess
+        git = lambda *a: subprocess.run(['git', '-C', self.d, *a], check=True, capture_output=True)
+        try:
+            git('init', '-q')
+        except (OSError, subprocess.CalledProcessError):
+            self.skipTest('no git')
+        for d in ('dist', '__pycache__', 'app/__pycache__'):
+            os.makedirs(os.path.join(self.d, d))
+            self.put(d + '/x.txt', b'%d' % (build.STEAM + 1), False)
+        self.assertEqual(build.around(self.d), [])
+        git('add', '-f', 'dist/x.txt', '__pycache__/x.txt', 'app/__pycache__/x.txt')
+        self.assertEqual(build.around(self.d), ['%s/x.txt: a Steam ID is in it' % d for d in ('__pycache__', 'app/__pycache__', 'dist')])
+
     def test_the_rest_of_the_repository(self):
         self.assertEqual(build.around(self.d), [])
         os.mkdir(os.path.join(self.d, 'docs'))
