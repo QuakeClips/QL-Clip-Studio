@@ -10,6 +10,7 @@ import io
 import json
 import os
 import re
+import stat
 import struct
 import subprocess
 import sys
@@ -66,6 +67,8 @@ def launcher(path, here=HERE):
     """(what is in the launcher, what is wrong with it)."""
     with open(os.path.join(here, 'build_files.json'), encoding='utf-8') as f:
         sha = json.load(f).get(LAUNCHER)
+    if linked(path):
+        return b'', ['%s: a link, and it has to be the program itself' % LAUNCHER]
     try:
         with open(path, 'rb') as f:
             raw = f.read()
@@ -88,15 +91,18 @@ def tracked(here=HERE):
 
 def around(here=HERE):
     """What must not be in the rest of the repository, which is not in the zip but can be read by everybody."""
-    wrong, seen = [x for x in links(here) if x.split('/')[0] not in PLACES], set()
+    wrong, seen = preflight(here), set()
+    if wrong:
+        return wrong
     for d, sub, names in os.walk(here):
-        sub[:] = [x for x in sub if x not in ('.git', 'dist', '__pycache__') and (d != here or x not in PLACES) and not os.path.islink(os.path.join(d, x))]
+        sub[:] = [x for x in sub if x not in ('.git', 'dist', '__pycache__') and (d != here or x not in PLACES) and not linked(os.path.join(d, x))]
         for n in sorted(names):
             seen.add(os.path.relpath(os.path.join(d, n), here).replace(os.sep, '/'))
     here_too = {k for k in tracked(here) if os.path.lexists(os.path.join(here, k))}
     for k in sorted(seen | {k for k in here_too if k.split('/')[0] not in PLACES or '__pycache__' in k.split('/')}):
         p = os.path.join(here, *k.split('/'))
-        if os.path.islink(p):
+        if not inside(here, k):
+            wrong.append('%s: a link, and none may be in here' % k)
             continue
         if os.path.isdir(p):
             wrong.append('%s: another repository, which cannot be looked into' % k)
@@ -106,37 +112,77 @@ def around(here=HERE):
     return wrong
 
 
+def linked(p):
+    """Is this a symbolic link, a Windows junction or any other reparse point? Then it can lead anywhere on the PC of whoever builds."""
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, 'st_file_attributes', 0) & 0x400) or bool(getattr(os.path, 'isjunction', lambda x: False)(p))
+
+
+def inside(here, rel):
+    """Does this path of the repository lie inside it, with no link on the way, the repository itself included? Nothing is read for that."""
+    root, p = os.path.realpath(here), here
+    if linked(here):
+        return False
+    for part in rel.replace(os.sep, '/').split('/'):
+        if part in ('', '.', '..'):
+            return False
+        p = os.path.join(p, part)
+        if linked(p):
+            return False
+    return os.path.realpath(p).startswith(root + os.sep)
+
+
 def links(here=HERE):
-    """Every symbolic link in the repository, as a file, as a folder or pointing nowhere, and every one git knows. None may be in it: a link can point anywhere on the PC of whoever builds,
-    and nothing here needs one."""
+    """Every link in the repository, as relative paths ('.' for the repository itself): symbolic links to a file, to a folder or to nowhere, Windows junctions and reparse points, and
+    every link git knows, also one that was checked out as a plain file. None may be in it, and nothing here needs one. Only names are looked at, no file is opened."""
+    if linked(here):
+        return ['.']
     out = set()
     for d, sub, names in os.walk(here):
-        sub[:] = [x for x in sub if x != '.git' or d != here]
         for n in sub + names:
-            if os.path.islink(os.path.join(d, n)):
+            if linked(os.path.join(d, n)):
                 out.add(os.path.relpath(os.path.join(d, n), here).replace(os.sep, '/'))
+        sub[:] = [x for x in sub if not linked(os.path.join(d, x)) and (x != '.git' or d != here)]
     if os.path.exists(os.path.join(here, '.git')):
         try:
             text = subprocess.run(['git', '-C', here, 'ls-files', '-s', '-z'], capture_output=True, check=True).stdout
         except (OSError, subprocess.CalledProcessError) as ex:
             raise SystemExit('git could not say which files belong to this repository: %s' % ex)
-        out |= {os.fsdecode(x.split(b'\t', 1)[1]) for x in text.split(b'\0') if x.startswith(b'120000 ')}
-    return ['%s: a symbolic link, and none may be in here' % k for k in sorted(out)]
+        for x in text.split(b'\0'):
+            if x:
+                k = os.fsdecode(x.split(b'\t', 1)[1])
+                if x.startswith(b'120000 ') or os.path.lexists(os.path.join(here, k)) and not inside(here, k):
+                    out.add(k)
+    return sorted(out)
+
+
+def preflight(here=HERE):
+    """What is wrong before anything is read: every link, in words. When this says anything, nothing in the repository is opened."""
+    return ['%s: a link, and none may be in here' % ('the repository itself' if k == '.' else k) for k in links(here)]
 
 
 def collect(here=HERE):
-    """({file: what is in it}, what is wrong). build_files.json: {file: SHA-256 of a program or an archive, or null for a text}. The launcher is on it, but not in the repository."""
+    """({file: what is in it}, what is wrong). build_files.json: {file: SHA-256 of a program or an archive, or null for a text}. The launcher is on it, but not in the repository.
+    Links are looked for first, and when there is one nothing is read at all."""
+    first = preflight(here)
+    if first:
+        return {}, first
     with open(os.path.join(here, 'build_files.json'), encoding='utf-8') as f:
         listed = json.load(f)
     listed.pop(LAUNCHER, None)
     there, raw, wrong = set(), {}, []
     for place in PLACES:
         for d, sub, names in os.walk(os.path.join(here, place)):
-            sub[:] = [x for x in sub if x != '__pycache__' and not os.path.islink(os.path.join(d, x))]
-            there |= {os.path.relpath(os.path.join(d, n), here).replace(os.sep, '/') for n in names if not os.path.islink(os.path.join(d, n))}
-    wrong += [x for x in links(here) if x.split('/')[0] in PLACES]
+            sub[:] = [x for x in sub if x != '__pycache__' and not linked(os.path.join(d, x))]
+            there |= {os.path.relpath(os.path.join(d, n), here).replace(os.sep, '/') for n in names if not linked(os.path.join(d, n))}
     wrong += ['%s: not in build_files.json' % k for k in sorted(there - set(listed))] + ['%s: missing' % k for k in sorted(set(listed) - there)]
     for k in sorted(there & set(listed)):
+        if not inside(here, k):                                          # nothing changed since the look above, or it is not read
+            wrong.append('%s: a link, and none may be in here' % k)
+            continue
         with open(os.path.join(here, *k.split('/')), 'rb') as f:
             raw[k] = f.read()
         if listed[k] and hashlib.sha256(raw[k]).hexdigest() != listed[k]:
@@ -152,6 +198,9 @@ def main():
     p.add_argument('--launcher', help='QL Clip Studio.exe, built from launcher/')
     p.add_argument('--check', action='store_true', help='only say whether everything is as it should be')
     a = p.parse_args()
+    wrong = preflight()
+    if wrong:
+        sys.exit('Not as it should be, nothing was read and no zip was made:\n' + '\n'.join(wrong))
     raw, wrong = collect()
     wrong += around()
     if a.launcher:

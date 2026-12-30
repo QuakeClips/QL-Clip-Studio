@@ -6,6 +6,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import zipfile
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -113,23 +114,73 @@ class Build(unittest.TestCase):
         git('add', '-f', 'dist/x.txt', '__pycache__/x.txt', 'app/__pycache__/x.txt')
         self.assertEqual(build.around(self.d), ['%s/x.txt: a Steam ID is in it' % d for d in ('__pycache__', 'app/__pycache__', 'dist')])
 
+    def link(self, name, to):
+        os.makedirs(os.path.dirname(os.path.join(self.d, name)) or self.d, exist_ok=True)
+        try:
+            os.symlink(to, os.path.join(self.d, name), target_is_directory=os.path.isdir(to))
+        except (OSError, NotImplementedError):
+            self.skipTest('this PC makes no links')
+
+    def outside(self):
+        """A folder outside the repository with a made-up file in it, and every file that is opened from now on."""
+        o = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, o, True)
+        with open(os.path.join(o, 'sample.py'), 'wb') as f:
+            f.write(b'print("outside")\n')
+        opened, real = [], open
+        patch = unittest.mock.patch('builtins.open', lambda f, *a, **k: (opened.append(os.path.realpath(f) if isinstance(f, str) else f), real(f, *a, **k))[1])
+        return o, opened, patch
+
     def test_no_symbolic_links(self):
-        """From the review of build 39: a folder that was a link in app/ went through both checks. A link to a folder, to a file, to nowhere, to a private folder, inside and outside app/."""
-        made = []
-        for name, to in (('app/elsewhere', os.path.join(self.d, 'native')), ('app/one.py', os.path.join(self.d, 'app', 'a.py')), ('app/nowhere.py', os.path.join(self.d, 'gone')),
-                         ('native/home', '/ho' + 'me/someone'), ('docs/x', os.path.join(self.d, 'app'))):
-            os.makedirs(os.path.dirname(os.path.join(self.d, name)), exist_ok=True)
-            try:
-                os.symlink(to, os.path.join(self.d, name), target_is_directory=os.path.isdir(to))
-            except (OSError, NotImplementedError):
-                self.skipTest('this PC makes no links')
-            made.append(name)
-        self.assertEqual(self.wrong().count('a symbolic link'), 4)
-        self.assertEqual(build.around(self.d), ['docs/x: a symbolic link, and none may be in here'])
-        self.assertEqual(sorted(x.split(':')[0] for x in build.links(self.d)), sorted(made))
-        for name in made:
-            os.remove(os.path.join(self.d, name)) if not os.path.isdir(os.path.join(self.d, name)) or os.path.islink(os.path.join(self.d, name)) else None
-        self.assertNotIn('symbolic', self.wrong() + ' '.join(build.around(self.d)))
+        """From the review of build 39: a folder that was a link in app/ went through both checks. A link to a folder, to a file, to nowhere, to a private folder, inside and outside app/.
+        Since the review of build 40 nothing is read when there is one."""
+        made = [('app/elsewhere', os.path.join(self.d, 'native')), ('app/one.py', os.path.join(self.d, 'app', 'a.py')), ('app/nowhere.py', os.path.join(self.d, 'gone')),
+                ('native/home', '/ho' + 'me/someone'), ('docs/x', os.path.join(self.d, 'app'))]
+        for name, to in made:
+            self.link(name, to)
+        want = ['%s: a link, and none may be in here' % k for k in sorted(n for n, _ in made)]
+        self.assertEqual(self.wrong(), ' | '.join(want))
+        self.assertEqual(build.around(self.d), want)
+        self.assertEqual(build.links(self.d), sorted(n for n, _ in made))                      # plain paths, not words
+        for name, _ in made:
+            os.remove(os.path.join(self.d, name))
+        self.assertEqual((self.wrong(), build.around(self.d)), ('', []))
+
+    def test_a_linked_app_folder_is_never_read(self):
+        """The review's case: app/ itself leads outside, and build_files.json allows app/sample.py. Before, its bytes were read and only refused later."""
+        o, opened, patch = self.outside()
+        shutil.rmtree(os.path.join(self.d, 'app'))
+        self.link('app', o)
+        self.listed = {'app/sample.py': None}
+        with patch:
+            raw, wrong = build.collect(self.d)
+            around = build.around(self.d)
+        self.assertEqual((raw, wrong, around), ({}, ['app: a link, and none may be in here'], ['app: a link, and none may be in here']))
+        self.assertFalse([f for f in opened if isinstance(f, str) and f.startswith(os.path.realpath(o))], opened)
+        self.assertNotIn(os.path.join(os.path.realpath(self.d), 'build_files.json'), opened)        # not even the list is opened
+
+    def test_a_link_further_up_the_way(self):
+        """app/sub leads outside: app/sub/sample.py is not a link itself, but its folder is."""
+        o, opened, patch = self.outside()
+        self.link('app/sub', o)
+        self.listed['app/sub/sample.py'] = None
+        with patch:
+            raw, wrong = build.collect(self.d)
+        self.assertEqual((raw, wrong), ({}, ['app/sub: a link, and none may be in here']))
+        self.assertFalse(build.inside(self.d, 'app/sub/sample.py'))
+        self.assertTrue(build.inside(self.d, 'app/a.py'))
+        self.assertFalse(build.inside(self.d, '../x') or build.inside(self.d, 'app/../../x'))
+        self.assertFalse([f for f in opened if isinstance(f, str) and f.startswith(os.path.realpath(o))], opened)
+
+    def test_the_repository_itself_is_a_link(self):
+        o = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, o, True)
+        try:
+            os.symlink(self.d, os.path.join(o, 'repo'), target_is_directory=True)
+        except (OSError, NotImplementedError):
+            self.skipTest('this PC makes no links')
+        self.assertEqual(build.links(os.path.join(o, 'repo')), ['.'])
+        self.assertEqual(build.collect(os.path.join(o, 'repo')), ({}, ['the repository itself: a link, and none may be in here']))
 
     def test_a_link_that_git_knows(self):
         """Also one that is only in what git has, as when it was checked out without links."""
@@ -141,7 +192,7 @@ class Build(unittest.TestCase):
             git('update-index', '--add', '--cacheinfo', '120000,%s,app/link' % blob)
         except (OSError, subprocess.CalledProcessError):
             self.skipTest('no git')
-        self.assertIn('app/link: a symbolic link', self.wrong())
+        self.assertEqual(self.wrong(), 'app/link: a link, and none may be in here')
 
     def test_the_rest_of_the_repository(self):
         self.assertEqual(build.around(self.d), [])
