@@ -28,6 +28,8 @@ The app itself runs on your PC, and no demo, result or video is sent anywhere. I
 
 Download the zip from Releases, unzip it, and open `QL Clip Studio.exe`. It needs 64-bit Windows and Quake Live. On first start, press **Install everything**.
 
+Optional: with [wolfcamql-fast](https://github.com/TenckHitomi/wolfcamql-fast) as the WolfcamQL program in Settings, clips are recorded without a window and without big temporary files. It needs `OpenAL64.dll` ([OpenAL Soft](https://openal-soft.org)) next to it. If it does not work, the app records the usual way.
+
 ## Run it from the source
 
 Python 3.11 or newer:

@@ -194,6 +194,13 @@ def pictures(path):
     return 0
 
 
+def silent(path):
+    """True if there is no sound at all in it. A quiet moment of a game is still far above this."""
+    _, err = run(['-i', path, '-vn', '-af', 'volumedetect', '-f', 'null', '-'], 120)
+    m = re.search(r'max_volume: (-?[\d.]+|-?inf) dB', err)
+    return not m or float(m[1]) < -80
+
+
 def small_picture(path):
     """True if the game only fills part of the frame, None when the video cannot be read to the end. The engine leaves the rest exactly black when its window is smaller than
     the recording, while even a dark scene has some light in it at some moment, also when health and ammo are left out."""

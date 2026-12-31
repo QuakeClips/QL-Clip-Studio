@@ -162,6 +162,10 @@ SAFE = dict(name='720p in a window', size=(1280, 720), offscreen=False, smooth=0
 # for every picture, and there are 60 in a second), so this takes a fraction of the time. It needs room on the disk for a minute.
 RAW = dict(FULL, raw=True)
 MODES = [RAW, FULL, PLAIN, SAFE]           # tried in this order; a single failure is usually a one-off, so the best picture is tried twice
+# Only with a WolfcamQL that can do it, such as wolfcamql-fast: it opens no window at all and hands every picture straight to the video tools, so
+# there is no big file in between.
+PIPE = dict(FULL, name='1080p without a window', pipe=True)
+OPENAL = 'OpenAL64.dll'
 SMOOTH_FPS = 120                           # best plays, when they are saved uncompressed: a song can slow them down, and then every picture is still a real one
 SPARE = 6e9                                # bytes that stay free on the disk, whatever happens
 
@@ -208,7 +212,7 @@ def switches(m, start, end, seen):
     return on + (['at %d set %s 0' % (b, k)] if b < end else [])
 
 
-def script(start, end, name, follow, client, speed=1.0, more=()):
+def script(start, end, name, follow, client, speed=1.0, more=(), kind='avi'):
     """The timed commands WolfcamQL runs once the demo has loaded."""
     lines = ['// written by Clip Studio for one recording', 'clearat', 'set cg_enableAtCommands 1', 'set timescale 1']
     if follow:
@@ -216,7 +220,7 @@ def script(start, end, name, follow, client, speed=1.0, more=()):
     if speed != 1:
         lines += ['at %d set timescale %g' % (start - 60, speed)]
     lines += list(more)
-    lines += ['at %d video avi name %s' % (start, name), 'at %d stopvideo' % end, 'at %d quit' % (end + 100)]
+    lines += ['at %d video %s name %s' % (start, kind, name), 'at %d stopvideo' % end, 'at %d quit' % (end + 100)]
     return '\n'.join(lines) + '\n'
 
 
@@ -334,6 +338,9 @@ def look(video, size=(640, 360), fps=FPS, clean=False, sound=True, wipe=False, f
     else:
         # the engine remembers the small window from an earlier recording and would only draw a corner of the picture
         s.update(r_useFbo=0, r_visibleWindowWidth='', r_visibleWindowHeight='')
+    if video.get('pipe'):                  # almost without loss, because _finish() makes the real video from it. The maps are linked by prepare(); looking through every
+        s.update(r_headless=1, s_useopenal=1, s_alDriver=OPENAL, s_alLoopback=1, s_alLoopbackRate=48000, fs_searchWorkshops=0,         # Workshop item of the server takes seconds
+                 cl_ffmpegPath=media.ffmpeg().replace('\\', '/'), cl_pipeEncoder=(media.card() if media.USE_CARD else '') or 'libx264', cl_pipeQp=12, cl_pipeBitrateKbps=0, cl_pipeScale='')
     return ''.join('set %s "%s"\n' % (k, v) for k, v in s.items())
 
 
@@ -355,6 +362,25 @@ def prepare(home, ql_dir, mapname):
                 _link(os.path.join(os.path.dirname(pk), f), os.path.join(base, f))
         return True
     return False
+
+
+def can_pipe(exe):
+    """Whether this WolfcamQL can record without a window. It says so by knowing the settings for it. Its sound needs OpenAL next to the program, and it only
+    finds the video tools in a folder with plain letters."""
+    tools = media.ffmpeg() or ''
+    if not exe or not tools or not tools.isascii() or not os.path.isfile(os.path.join(os.path.dirname(exe), OPENAL)):
+        return False
+    try:
+        with open(exe, 'rb') as f:
+            b = f.read()
+    except OSError:
+        return False
+    return all(x in b for x in (b'cl_pipeEncoder', b's_alLoopback', b'r_headless'))
+
+
+def modes(exe, hidden):
+    """The ways to record with this program, best first. Somebody who wants to see the game window gets one."""
+    return ([PIPE] if hidden and can_pipe(exe) else []) + MODES
 
 
 def raw_size(m, replay=False, fps=FPS):
@@ -382,6 +408,11 @@ def all_fit(jobs, home, fps):
 
 # the colors of an uncompressed recording, turned into those of a video in the same way as with the engine's own compression
 COLORS = ['-vf', 'scale=out_range=pc:out_color_matrix=bt601:flags=accurate_rnd+full_chroma_int+bicubic,format=yuv420p,setparams=range=pc:colorspace=bt470bg']
+
+
+# the same for one that came through the pipe, which has the usual colors of a video but does not say so
+PIPE_COLORS = [COLORS[0], COLORS[1].replace('scale=', 'scale=in_range=tv:in_color_matrix=bt601:')]
+PIPE_SOUND = ['-af', 'volume=3dB,alimiter=limit=0.95:level=0']        # OpenAL is 0 to 6 dB quieter than the engine's own sound, depending on the scene
 
 
 def cut(extractor, demo, start, end, out):
@@ -432,15 +463,20 @@ def _tidy(home):
 
 def _remove(files):
     for f in files:
-        try:
-            os.remove(f)
-        except OSError:
-            pass
+        for _ in range(10):
+            try:
+                os.remove(f)
+            except FileNotFoundError:
+                pass
+            except OSError:                                  # the video tools let go of it a moment after the engine was stopped
+                time.sleep(0.1)
+                continue
+            break
 
 
 def _start(home, cfg, video, demo, popen):
-    aside = Aside() if cfg.get('hidden') and video['offscreen'] else None      # drawn in the window itself, it has to be visible
-    env = dict(os.environ, **(dict(SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN='1') if aside else {}), **(dict(SDL_AUDIODRIVER='dummy') if cfg.get('no_sound') else {}))
+    aside = Aside() if cfg.get('hidden') and video['offscreen'] and not video.get('pipe') else None      # drawn in the window itself, it has to be visible
+    env = dict(os.environ, **(dict(SDL_WINDOW_NO_ACTIVATION_WHEN_SHOWN='1') if aside else {}), **(dict(SDL_AUDIODRIVER='dummy') if cfg.get('no_sound') or video.get('pipe') else {}))
     p = popen([cfg['wolfcam'], '+set', 'fs_homepath', home, '+demo', demo], cwd=os.path.dirname(cfg['wolfcam']), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     return p, aside
 
@@ -449,11 +485,13 @@ def _finish(raw, out_mp4, seconds, fps, video, replay, times=None):
     """Checks what the engine wrote and turns it into the MP4."""
     times, t0 = {} if times is None else times, time.time()
     bad = media.check(raw, seconds, still_ok=replay)
+    if video.get('pipe') and not replay and media.silent(raw):       # without a working OpenAL it records no sound and does not say so
+        bad.append('it has no sound')
     if bad:
         raise CaptureError('The recording was rejected: ' + '; '.join(bad))
     times['check'], t0 = time.time() - t0, time.time()
     tmp = out_mp4 + '.part.mp4'
-    code, err = media.encode(['-y', '-i', raw] + (COLORS if video.get('raw') else []), 17, ['-g', str(fps // 2)] + (['-an'] if replay else ['-c:a', 'aac', '-b:a', '192k']) + ['-movflags', '+faststart', tmp])
+    code, err = media.encode(['-y', '-i', raw] + (PIPE_COLORS if video.get('pipe') else COLORS if video.get('raw') else []), 17, ['-g', str(fps // 2)] + (['-an'] if replay else (PIPE_SOUND if video.get('pipe') else []) + ['-c:a', 'aac', '-b:a', '192k']) + ['-movflags', '+faststart', tmp])
     if code or not media.probe(tmp):
         raise CaptureError('The recording could not be converted to MP4.')
     times['convert'] = time.time() - t0
@@ -467,7 +505,7 @@ def record(m, demo, out_mp4, cfg, replay=False, popen=subprocess.Popen, video=No
     video = video or cfg.get('video') or FULL
     start, end, speed = _wanted(m, replay)
     _allowed(m, demo, cfg)
-    fps = SMOOTH_FPS if video.get('raw') and m.get('origin') == 'play' and not replay and raw_fits(m, cfg['home'], False, SMOOTH_FPS) else FPS
+    fps = SMOOTH_FPS if m.get('origin') == 'play' and not replay and (video.get('pipe') or video.get('raw') and raw_fits(m, cfg['home'], False, SMOOTH_FPS)) else FPS
     home, times = cfg['home'], cfg.setdefault('times', {})      # how long each step took, for recording_log.txt
     times.clear()
     times['fps'] = fps
@@ -483,7 +521,7 @@ def record(m, demo, out_mp4, cfg, replay=False, popen=subprocess.Popen, video=No
     try:
         cut(cfg['extractor'], demo, start - PREROLL_MS, end + POSTROLL_MS, clip)
         with open(cfgfile, 'w', encoding='ascii') as f:
-            f.write(script(start, end, name, m['follow'], m['client'], speed, switches(m, start, end, seen)))
+            f.write(script(start, end, name, m['follow'], m['client'], speed, switches(m, start, end, seen), 'pipe' if video.get('pipe') else 'avi'))
         with open(setfile, 'w', encoding='ascii') as f:
             f.write(look(video, cfg.get('window') or (640, 360), fps, m.get('origin') == 'play' and (cfg.get('clean') or False), not cfg.get('no_sound'), wipe, bool(m.get('drawn'))))
         p, aside = _start(home, cfg, video, name + ext, popen)
@@ -503,10 +541,10 @@ def record(m, demo, out_mp4, cfg, replay=False, popen=subprocess.Popen, video=No
                 aside.look(p.pid)
             time.sleep(0.01 if aside else 0.2)
         times['film'] = time.time() - t0 - times.get('load', 0)
-        vids = _videos(home, name)
+        vids = _done(home, name, video)
         if not vids and closed_by_hand(home):
             raise Closed('You closed the game window.')
-        if not vids and no_sound_device(home) and not cfg.get('no_sound'):
+        if not vids and not video.get('pipe') and no_sound_device(home) and not cfg.get('no_sound'):
             cfg['no_sound'] = True                           # it plays into nothing then; the sound of the game is still in the clip
             return record(m, demo, out_mp4, cfg, replay, popen, video, seen)
         if not vids:
@@ -540,7 +578,7 @@ def parts(jobs):
     return out
 
 
-def run_script(row, following):
+def run_script(row, following, kind='avi'):
     """The timed commands for one demo with several clips. following: the name of the demo that comes after it, or ''."""
     more = any(j['m']['follow'] for j in row)
     lines = ['// written by Clip Studio', 'clearat', 'set cg_enableAtCommands 1', 'set timescale 1', 'set cg_wh 0', 'set r_shownormals 0']
@@ -553,7 +591,7 @@ def run_script(row, following):
         if j['speed'] != 1:
             lines.append('at %d set timescale %g' % (a - 60, j['speed']))
         on = switches(m, a, b, j['seen'])
-        lines += on + ['at %d video avi name %s' % (a, j['name']), 'at %d stopvideo' % b]
+        lines += on + ['at %d video %s name %s' % (a, kind, j['name']), 'at %d stopvideo' % b]
         lines += ['at %d set %s 0' % (b + 30, k) for k in sorted({x.split()[3] for x in on})]
         if j['speed'] != 1:
             lines.append('at %d set timescale 1' % (b + 30))
@@ -596,7 +634,7 @@ def record_run(jobs, cfg, done, popen=subprocess.Popen, video=RAW, fps=FPS, clea
         if cancel():
             return
         try:
-            vids = _videos(home, j['name'])
+            vids = _done(home, j['name'], video)
             if vids:
                 _finish(max(vids, key=os.path.getsize), j['out'], (j['end'] - j['start']) / 1000.0 / j['speed'], fps, video, j['replay'])
                 ready.append(j)
@@ -624,7 +662,7 @@ def record_run(jobs, cfg, done, popen=subprocess.Popen, video=RAW, fps=FPS, clea
                 file = os.path.join(base, 'qlcs_run%d.cfg' % n)
                 files.append(file)
                 with open(file, 'w', encoding='ascii') as f:
-                    f.write('set qlcs_job "exec qlcs_run%d.cfg"\n' % (n + 1) + run_script(row, kept[n + 1][0] if n + 1 < len(kept) else ''))
+                    f.write('set qlcs_job "exec qlcs_run%d.cfg"\n' % (n + 1) + run_script(row, kept[n + 1][0] if n + 1 < len(kept) else '', 'pipe' if video.get('pipe') else 'avi'))
                 order += row
             with open(files[0], 'w', encoding='ascii') as f:         # the engine runs this file whenever a demo has loaded
                 f.write('vstr qlcs_job\n')
@@ -657,7 +695,7 @@ def record_run(jobs, cfg, done, popen=subprocess.Popen, video=RAW, fps=FPS, clea
                 p.wait()
             pool.shutdown(wait=True)
             _remove(files + [v for j in good for v in _videos(home, j['name'])])
-    if not ready and not cfg.get('no_sound') and not cancel() and no_sound_device(home):
+    if not ready and not video.get('pipe') and not cfg.get('no_sound') and not cancel() and no_sound_device(home):
         cfg['no_sound'] = True                               # see record()
         return record_run(jobs, cfg, done, popen, video, fps, clean)
     return len(ready)
@@ -667,5 +705,10 @@ def _videos(home, name):
     out = []
     for dp, _, fs in os.walk(home):
         if os.path.basename(dp).startswith('video'):
-            out += [os.path.join(dp, f) for f in fs if f.startswith(name) and f.lower().endswith(('.avi', '.mkv', '.mp4'))]
+            out += [os.path.join(dp, f) for f in fs if f.startswith(name) and f.lower().endswith(('.avi', '.mkv', '.mp4', '.wav', '.log'))]
     return out
+
+
+def _done(home, name, video):
+    """What can be made into a clip. Through the pipe, pictures and sound come as two files first; only the one that has both counts."""
+    return [v for v in _videos(home, name) if not video.get('pipe') or os.path.basename(v) == name + '.mp4']

@@ -1585,13 +1585,13 @@ class Studio:
         at, of, bad = [0], max(1, len(jobs)), ''
         step = lambda n: self.note('Recording without names, clip %d of %d' % (min(of, int(n) + 1), of), min(1, n / of), log=False)
         cfg = dict(wolfcam=self.wolfcam(), ql_dir=self.ql_dir(), extractor=self.extractor(), home=self.dirs['engine'], cancel=lambda: self.cancel, window=gameplay.window(self.settings['window']),
-                   hidden=self.settings['window'] == 'hidden', clean='blind', modes=list(gameplay.MODES), note=lambda j, n, _: step(at[0] + n))
+                   hidden=self.settings['window'] == 'hidden', clean='blind', modes=gameplay.modes(self.wolfcam(), self.settings['window'] == 'hidden'), note=lambda j, n, _: step(at[0] + n))
         step(0)
         try:
             for at[0] in range(0, len(jobs), gameplay.RUN_MOST):
                 part = jobs[at[0]:at[0] + gameplay.RUN_MOST]
                 mode = self.best_first(cfg['modes'], part[0]['m'], False)[0]
-                fps = gameplay.SMOOTH_FPS if mode.get('raw') else gameplay.FPS
+                fps = gameplay.SMOOTH_FPS if mode.get('raw') or mode.get('pipe') else gameplay.FPS
                 if len(part) > 1 and (not mode.get('raw') or gameplay.all_fit(part, self.dirs['engine'], fps)):
                     gameplay.record_run(part, cfg, lambda j: None, video=mode, fps=fps, clean='blind')
                 for n, j in enumerate(part):
@@ -1808,7 +1808,8 @@ class Studio:
 
     def capture(self, ids):
         cfg = dict(wolfcam=self.wolfcam(), ql_dir=self.ql_dir(), extractor=self.extractor(), home=self.dirs['engine'],
-                   cancel=lambda: self.cancel, window=gameplay.window(self.settings['window']), hidden=self.settings['window'] == 'hidden', clean=self.settings['clean'], modes=list(gameplay.MODES))
+                   cancel=lambda: self.cancel, window=gameplay.window(self.settings['window']), hidden=self.settings['window'] == 'hidden', clean=self.settings['clean'],
+                   modes=gameplay.modes(self.wolfcam(), self.settings['window'] == 'hidden'))
         # an entry is a moment's id, or dict(id, xray, xstyle, replay) for a clip with its own see-through choice
         ids = [c for c in (x if isinstance(x, dict) else dict(id=x) for x in ids) if self.by_id(c['id'])['origin'] != 'own']
         for c in ids:
@@ -1946,7 +1947,7 @@ class Studio:
                     continue
                 jobs.sort(key=lambda j: j['replay'])             # first all clips, then the replays: they are ready to watch sooner
                 mode = self.best_first(cfg['modes'], jobs[0]['m'], False)[0]
-                fps = gameplay.SMOOTH_FPS if play and mode.get('raw') else gameplay.FPS
+                fps = gameplay.SMOOTH_FPS if play and (mode.get('raw') or mode.get('pipe')) else gameplay.FPS
                 if mode.get('raw') and not gameplay.all_fit(jobs, self.dirs['engine'], fps):
                     return
                 began, shown = time.time(), [None]
@@ -1989,7 +1990,7 @@ class Studio:
                     cfg['modes'] = modes[n:]
                 return
             except gameplay.CaptureError as ex:
-                if mode.get('raw') and not self.cancel and not isinstance(ex, gameplay.Closed):
+                if (mode.get('raw') or mode.get('pipe')) and not self.cancel and not isinstance(ex, gameplay.Closed):
                     self.learn(mode, m, replay, {}, True)
                 self.log_recording(m, replay, mode, str(ex), began, cfg.get('times'))
                 if self.cancel or isinstance(ex, gameplay.Closed) or n == len(modes) - 1 or not re.search('without writing|did not finish|rejected', str(ex)):
@@ -2002,6 +2003,9 @@ class Studio:
         if not any(x.get('raw') for x in modes):
             return modes
         ms = self._load(os.path.join(self.home, 'recording_speed.json')) or {}
+        if modes[0].get('pipe'):                                 # quicker than both, and it needs no room
+            rest = self.best_first(modes[1:], m, replay)
+            return rest if ms.get('pipe_failed', 0) > 1 else modes[:1] + rest
         raw, packed = ms.get('raw'), ms.get('packed')
         slow = raw and raw > 45 and (packed is None or packed < raw) or ms.get('raw_failed', 0) > 1
         if slow or not gameplay.raw_fits(m, self.dirs['engine'], replay):
@@ -2015,16 +2019,15 @@ class Studio:
         return t[len(t) // 2] if t else 0
 
     def learn(self, mode, m, replay, times, failed=False):
-        """Milliseconds per picture, for each of the two ways. One that failed twice in a row is not tried again."""
+        """Milliseconds per picture, for each of the ways. One that failed twice in a row is not tried again."""
         a, b = gameplay.replay_window(m) if replay else (m['start'], m['end'])
         n = (b - a) / 1000.0 / (gameplay.REPLAY_SPEED[gameplay.replay_kind(m)] if replay else 1.0) * times.get('fps', gameplay.FPS)
-        p, k = os.path.join(self.home, 'recording_speed.json'), 'raw' if mode.get('raw') else 'packed'
+        p, k = os.path.join(self.home, 'recording_speed.json'), 'pipe' if mode.get('pipe') else 'raw' if mode.get('raw') else 'packed'
         ms = self._load(p) or {}
         if failed:
-            self._save(p, dict(ms, raw_failed=ms.get('raw_failed', 0) + 1))
+            self._save(p, dict(ms, **{k + '_failed': ms.get(k + '_failed', 0) + 1}))
         elif times.get('film') and n > 60:
-            if k == 'raw':
-                ms.pop('raw_failed', None)
+            ms.pop(k + '_failed', None)
             new = 1000.0 * (times['film'] + times.get('convert', 0) + times.get('check', 0)) / n
             ms[k] = round(new if ms.get(k) is None else 0.6 * ms[k] + 0.4 * new, 1)
             self._save(p, ms)
@@ -2339,6 +2342,8 @@ class Studio:
                     v = gameplay.find_wolfcam(v)
                     if not v:
                         raise RuntimeError('No WolfcamQL program was found there.')
+                    q = os.path.join(self.home, 'recording_speed.json')
+                    self._save(q, {a: b for a, b in (self._load(q) or {}).items() if a != 'pipe_failed'})      # chosen again, so it gets another chance
                 if k == 'ql_dir' and v and not os.path.isfile(os.path.join(v, 'baseq3', 'pak00.pk3')):
                     raise RuntimeError('Quake Live is not in that folder. Choose the folder named Quake Live, inside Steam, steamapps, common.')
                 s[k] = v

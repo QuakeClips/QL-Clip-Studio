@@ -1071,5 +1071,81 @@ class TheScore(unittest.TestCase):
                 self.assertNotRegex(h.read(), r'(?m)^\s*(import|from)[^\n]*\bstats\b|studio_stats')
 
 
+
+class WithoutAWindow(unittest.TestCase):
+    """Recording with a WolfcamQL that needs no window. No engine and no video tools are started here."""
+
+    def setUp(self):
+        import gameplay, media
+        self.g, self.d = gameplay, tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        for name, to in (('ffmpeg', lambda: 'C:\\tools\\ffmpeg.exe'), ('card', lambda: 'h264_nvenc')):
+            p = unittest.mock.patch.object(media, name, to)
+            p.start()
+            self.addCleanup(p.stop)
+        self.exe = os.path.join(self.d, 'wolfcamql.exe')
+        self.write('wolfcamql.exe', b'..cl_pipeEncoder..s_alLoopback..r_headless..')
+        self.write(gameplay.OPENAL, b'x')
+
+    def write(self, name, what):
+        with open(os.path.join(self.d, name), 'wb') as f:
+            f.write(what)
+
+    def test_only_with_a_program_that_can(self):
+        g = self.g
+        self.assertEqual(g.modes(self.exe, True), [g.PIPE] + g.MODES)
+        self.assertEqual(g.modes(self.exe, False), g.MODES)                 # somebody who wants to see the window gets one
+        self.assertEqual(g.modes('', True), g.MODES)
+        with unittest.mock.patch.object(g.media, 'ffmpeg', lambda: 'C:\\Ren\u00e9\\ffmpeg.exe'):
+            self.assertFalse(g.can_pipe(self.exe))
+        os.remove(os.path.join(self.d, g.OPENAL))                           # it would record without sound
+        self.assertFalse(g.can_pipe(self.exe))
+        self.write(g.OPENAL, b'x')
+        self.write('wolfcamql.exe', b'the usual one, with r_useFbo')
+        self.assertEqual(g.modes(self.exe, True), g.MODES)
+
+    def test_what_the_engine_is_told(self):
+        g = self.g
+        a, b = g.look(g.PIPE), g.look(g.RAW)
+        for x in ('r_headless "1"', 's_useopenal "1"', 's_alLoopback "1"', 'cl_ffmpegPath "C:/tools/ffmpeg.exe"', 'cl_pipeEncoder "h264_nvenc"', 'fs_searchWorkshops "0"'):
+            self.assertIn('set %s\n' % x, a)
+        self.assertNotIn('pipe', b.lower())
+        self.assertIn('set s_useopenal "0"\n', b)                           # the engine remembers it from the last time
+        self.assertIn('at 1000 video pipe name x\n', g.script(1000, 2000, 'x', False, None, kind='pipe'))
+        self.assertIn('at 1000 video avi name x\n', g.script(1000, 2000, 'x', False, None))
+        with unittest.mock.patch.object(g.media, 'card', lambda: ''):
+            self.assertIn('cl_pipeEncoder "libx264"', g.look(g.PIPE))
+
+    def test_half_made_files_do_not_count(self):
+        g, v = self.g, os.path.join(self.d, 'videos')
+        os.mkdir(v)
+        for n in ('x.video.mp4', 'x.audio.wav', 'x.ffmpeg.log'):
+            self.write(os.path.join('videos', n), b'1')
+        self.assertEqual(g._done(self.d, 'x', g.PIPE), [])
+        self.assertEqual(len(g._videos(self.d, 'x')), 3)                    # but all of it is cleaned up
+        self.write(os.path.join('videos', 'x.mp4'), b'1')
+        self.assertEqual(g._done(self.d, 'x', g.PIPE), [os.path.join(v, 'x.mp4')])
+
+    def test_not_tried_again_after_two_failures(self):
+        try:
+            import studio
+        except ImportError as ex:                                           # it needs what the app installs by itself
+            self.skipTest(str(ex))
+        g, s = self.g, studio.Studio.__new__(studio.Studio)
+        s.home, s.dirs, m = self.d, dict(engine=self.d), dict(start=0, end=1000, t=500, t0=400, t1=500)
+        first = lambda: s.best_first(g.modes(self.exe, True), m, False)[0]
+        with unittest.mock.patch.object(g, 'raw_fits', lambda *a: True):
+            s.learn(g.PIPE, m, False, {}, True)
+            self.assertEqual(first(), g.PIPE)
+            s.learn(g.PIPE, m, False, dict(film=1.0, fps=120))              # it worked, so the count starts anew
+            s.learn(g.PIPE, m, False, {}, True)
+            self.assertEqual(first(), g.PIPE)
+            s.learn(g.PIPE, m, False, {}, True)
+            self.assertEqual(first(), g.RAW)
+        with unittest.mock.patch.object(g, 'raw_fits', lambda *a: False):   # a full disk is no reason against it, only against the big files
+            os.remove(os.path.join(self.d, 'recording_speed.json'))
+            self.assertEqual([x['name'] for x in s.best_first(g.modes(self.exe, True), m, False)][:2], [g.PIPE['name'], g.FULL['name']])
+
+
 if __name__ == '__main__':
     unittest.main()
